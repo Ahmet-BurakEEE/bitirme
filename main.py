@@ -22,6 +22,7 @@ from box import alev_kutusu_ciz
 from log import logger_al
 from modelentegrasyon import FireModelEntegrasyon
 from state import AlevDurumu, KameraDurumu, SistemDurumu
+from yayin import WebYayini
 
 ROS_DIST_PACKAGES = "/opt/ros/noetic/lib/python3/dist-packages"
 if os.path.isdir(ROS_DIST_PACKAGES) and ROS_DIST_PACKAGES not in sys.path:
@@ -56,6 +57,8 @@ class PipelineYoneticisi:
         self._son_kare: Optional[np.ndarray] = None
         self._son_kare_zamani: float = 0.0
         self._opencv_cap: Optional[cv2.VideoCapture] = None
+        self._ekran_aktif: bool = False
+        self._web: Optional[WebYayini] = None
 
     # ------------------------------------------------------------------
     # ADIM 1: ROS BAŞLATMA
@@ -251,9 +254,16 @@ class PipelineYoneticisi:
             self.logger.error("Model yuklenemedigi icin tespit baslatilamadi.")
             return 1
 
-        ekran_aktif = self.args.goster and bool(os.environ.get("DISPLAY") or platform.system() != "Linux")
-        if self.args.goster and not ekran_aktif:
+        self._ekran_aktif = self.args.goster and bool(
+            os.environ.get("DISPLAY") or platform.system() != "Linux"
+        )
+        if self.args.goster and not self._ekran_aktif:
             self.logger.warning("DISPLAY bulunamadi, pencere acilmadan arka planda devam ediliyor.")
+
+        if self.args.web:
+            self._web = WebYayini(port=self.args.web_port, logger=self.logger)
+            if not self._web.baslat():
+                self._web = None
 
         self.logger.info("Pipeline hazir. Durdurmak icin Ctrl+C veya pencereden 'q' tusuna basin.")
 
@@ -264,7 +274,7 @@ class PipelineYoneticisi:
 
             # Tek bir karedeki hata tüm sistemi durdurmasın: logla ve devam et.
             try:
-                if not self._dongu_adimi(ekran_aktif):
+                if not self._dongu_adimi():
                     break
             except Exception as hata:
                 self.logger.error("Dongu hatasi engellendi, sistem devam ediyor: %s", hata)
@@ -272,17 +282,40 @@ class PipelineYoneticisi:
 
         return 0
 
-    def _dongu_adimi(self, ekran_aktif: bool) -> bool:
+    def _goruntu_goster(self, goruntu: np.ndarray, bekleme_ms: int) -> bool:
+        """
+        Kareyi web yayınına ve (açıksa) pencereye verir. 'q' basılırsa False döner.
+
+        Pencere desteği olmayan OpenCV'de (örn. Docker) bir kez uyarır ve pencereyi kapatır.
+        """
+        if self._web is not None:
+            self._web.kare_guncelle(goruntu)
+
+        if not self._ekran_aktif:
+            return True
+
+        try:
+            cv2.imshow("Ates Tespit Pipeline", goruntu)
+            return not (cv2.waitKey(bekleme_ms) & 0xFF == ord("q"))
+        except cv2.error as hata:
+            self._ekran_aktif = False
+            self.logger.warning(
+                "Pencere acilamadi, bu OpenCV pencere desteklemiyor (%s). "
+                "Pencere kapatildi; goruntuyu izlemek icin --web kullanin.",
+                str(hata).strip().splitlines()[0][:120],
+            )
+            return True
+
+    def _dongu_adimi(self) -> bool:
         """Tek bir kareyi işler. Kullanıcı 'q' ile çıkmak isterse False döner."""
         kare = self._kare_al()
 
         if kare is None or self.durum.kamera_durumu != KameraDurumu.CALISIYOR:
             self._ros_alev_yayinla(False)
-            if ekran_aktif:
-                cv2.imshow("Ates Tespit Pipeline", self._durum_ekrani_olustur())
-                return not (cv2.waitKey(100) & 0xFF == ord("q"))
-            time.sleep(0.5)
-            return True
+            devam = self._goruntu_goster(self._durum_ekrani_olustur(), 100)
+            if not self._ekran_aktif:
+                time.sleep(0.5)
+            return devam
 
         alev_var, tespitler, en_yuksek_guven = self.model.tahmin_et(kare)
         self.durum.alev_guncelle(
@@ -296,10 +329,9 @@ class PipelineYoneticisi:
         if alev_var:
             alev_kutusu_ciz(kare, tespitler)
 
-        if ekran_aktif:
+        if self._ekran_aktif or self._web is not None:
             self._ekran_ustu_durum_yaz(kare)
-            cv2.imshow("Ates Tespit Pipeline", kare)
-            return not (cv2.waitKey(1) & 0xFF == ord("q"))
+            return self._goruntu_goster(kare, 1)
 
         return True
 
@@ -343,6 +375,10 @@ class PipelineYoneticisi:
     def temizle(self) -> None:
         """Açılan kamera ve alt süreçleri güvenli biçimde kapatır."""
         self.logger.info("Pipeline kapatiliyor, kaynaklar temizleniyor...")
+        if self._web is not None:
+            self._web.durdur()
+            self._web = None
+
         if self._opencv_cap is not None:
             self._opencv_cap.release()
             self._opencv_cap = None
@@ -436,6 +472,17 @@ def argumanlari_al() -> argparse.Namespace:
         "--goster",
         action="store_true",
         help="Ekranda canli goruntu penceresi acar",
+    )
+    parser.add_argument(
+        "--web",
+        action="store_true",
+        help="Canli goruntuyu tarayicidan izlenecek sekilde yayinlar (Docker icin)",
+    )
+    parser.add_argument(
+        "--web-port",
+        type=int,
+        default=8080,
+        help="Web yayini portu (varsayilan: 8080)",
     )
     return parser.parse_args()
 
