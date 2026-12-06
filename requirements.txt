@@ -1,0 +1,6 @@
+# pip install -r requirements.txt
+# Not: rospy, cv_bridge, sensor_msgs, std_msgs pip ile kurulmaz;
+# robotta ROS Noetic (apt: ros-noetic-desktop, ros-noetic-cv-bridge, ros-noetic-usb-cam) ile gelir.
+ultralytics
+opencv-python
+numpy
